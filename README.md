@@ -57,8 +57,19 @@ CLI는 기본적으로
 
 ## 수동 갱신과 복구
 
-`p="$HOME/.local/state/nix/profiles/agent-wiki"`를 다시 설정한다. 로컬 체크아웃을 원하는 커밋으로 옮긴 뒤 `nix flake check`와 `nix build --no-link .#default`
-(서비스 호스트는 `.#full`)를 실행한다. `nix profile list --profile "$p"`에서 원본을 확인하고
+`p="$HOME/.local/state/nix/profiles/agent-wiki"`를 다시 설정한다. 로컬 체크아웃을 원하는 커밋으로 옮긴 뒤 설치한 유형에 맞게 검사한다.
+
+기본형(`default`)은 묶음과 훅만 검사한다. x86_64-linux에서는 다음 명령으로 ROCm 없이 검사할 수 있다.
+
+```sh
+nix build --no-link .#checks.x86_64-linux.default .#checks.x86_64-linux.hooks
+```
+
+aarch64-linux에서는 위 두 경로의 `x86_64-linux`를 `aarch64-linux`로 바꾼다.
+x86_64-linux에서 `nix flake check`는 `full`의 ROCm 의존성까지 포함한다.
+서비스 호스트(`full`, x86_64-linux 전용)는 전체 검사를 실행한 뒤 `nix build --no-link .#full`로 빌드한다.
+
+검사를 통과하면 `nix profile list --profile "$p"`에서 원본을 확인하고
 `nix profile upgrade --profile "$p" --all`로 이 전용 프로필만 갱신한다.
 default에서 full로 변경할 때는 `nix build --no-link .#full`로 먼저 빌드하고,
 `nix profile history --profile "$p"`에서 현재 세대 번호를 기록한다. 다른 패키지가 없는 전용 프로필인지 확인한 뒤
