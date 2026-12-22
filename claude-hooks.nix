@@ -20,8 +20,9 @@
       ];
     }
   ];
-  # Keep the command string stable: array entries are unioned on merge, so a
-  # changed command would be added next to the old one instead of replacing it.
+  # With wikiBin set, merge-settings.jq in nixos-config matches command hooks
+  # by exact string: one of five argument lists after either bare agent-wiki
+  # or the shell-quoted profile path. Explicit legacy commands also match.
   UserPromptSubmit = [
     {
       hooks = [
@@ -32,8 +33,9 @@
       ];
     }
   ];
-  # Event reminders share the interval counter; keep these command strings
-  # stable because activation unions hook entries. Event processing fails open.
+  # Event reminders share the interval counter and fail open.
+  # Activation removes managed commands before merging the current hooks.
+  # Other hooks survive, including calls with unlisted arguments.
   PostToolUse = [
     {
       matcher = "Bash";
@@ -69,8 +71,8 @@
   ];
   # A failure's exact error text and a skill's tag identify useful knowledge;
   # ordinary calls and successful output mostly identify the topic already in hand.
-  # Keep the command string stable: array entries are unioned on merge, so a
-  # changed command would be added next to the old one instead of replacing it.
+  # When changing arguments, add the new form to managed_commands in the
+  # consumer and retain the old form so activation can remove stale hooks.
   PreToolUse = [
     {
       matcher = "Skill";
