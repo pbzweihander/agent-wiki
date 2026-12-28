@@ -8,10 +8,14 @@ mod bot_guard;
 mod bulletin;
 #[path = "integration/codex_hooks.rs"]
 mod codex_hooks;
+#[path = "integration/combined_search.rs"]
+mod combined_search;
 #[path = "integration/records.rs"]
 mod records;
 #[path = "integration/semantic.rs"]
 mod semantic;
+#[path = "integration/session_read.rs"]
+mod session_read;
 
 /// Drops every inherited `AGENT_WIKI_*` and `CLAUDE_WIKI_*` setting and
 /// `ORCA_BOT_HOME`, so a value exported by the developer (for example
@@ -53,6 +57,8 @@ fn polluted_environment_never_reaches_fixtures() {
         "codex_hooks::codex_hook_commands_accept_payloads_inject_context_and_reset_on_rollout_sync",
         "records::backfill_includes_orca_and_exec_and_reports_exclusion_reasons",
         "semantic::no_refresh_reads_the_existing_index_without_writing",
+        "session_read::exchange_respects_turn_boundaries_and_harness",
+        "combined_search::scopes_keep_page_consumers_and_private_sessions_separate",
     ];
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--test-threads", "1"])

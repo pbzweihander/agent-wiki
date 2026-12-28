@@ -107,6 +107,15 @@ enum Request {
         prompt: String,
         n: i64,
     },
+    #[serde(rename = "session_search")]
+    SessionSearch {
+        query: String,
+        scope: String,
+        lexical: Vec<i64>,
+        exclude: Vec<String>,
+        project: Option<String>,
+        n: usize,
+    },
     Dense {
         query: String,
         n: i64,
@@ -126,7 +135,7 @@ enum Request {
 #[derive(Deserialize)]
 struct Response<T> {
     ok: bool,
-    results: Option<Vec<T>>,
+    results: Option<T>,
     error: Option<serde_json::Value>,
 }
 
@@ -188,7 +197,7 @@ fn exchange<T: DeserializeOwned>(
     request: Request,
     deadline: Instant,
     timeout: Duration,
-) -> Result<Vec<T>, String> {
+) -> Result<T, String> {
     let mut bytes = serde_json::to_vec(&request).map_err(|_| "invalid request")?;
     bytes.push(b'\n');
     if bytes.len() > MAX_MESSAGE_BYTES {
@@ -235,6 +244,8 @@ fn exchange<T: DeserializeOwned>(
                 serde_json::from_slice(&bytes).map_err(|_| "invalid response")?;
             return if response.ok {
                 response.results.ok_or_else(|| "invalid response".into())
+            } else if matches!(request, Request::SessionSearch { .. }) {
+                Err("session search unavailable".into())
             } else {
                 let reason = response.error.as_ref().and_then(|error| error.as_str());
                 Err(reason.map_or_else(
@@ -257,7 +268,7 @@ fn exchange_at<T: DeserializeOwned + Send + 'static>(
     path: PathBuf,
     request: Request,
     timeout: Duration,
-) -> Result<Vec<T>, String> {
+) -> Result<T, String> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or("invalid timeout")?;
@@ -283,7 +294,7 @@ fn request_at_with_status(
     request: Request,
     timeout: Duration,
 ) -> Result<Vec<Hit>, String> {
-    exchange_at::<WireHit>(path, request, timeout)?
+    exchange_at::<Vec<WireHit>>(path, request, timeout)?
         .into_iter()
         .map(WireHit::into_hit)
         .collect::<Option<Vec<_>>>()
@@ -395,6 +406,27 @@ pub fn dense_with_status(query: &str, n: i64, mode: DenseMode) -> (Vec<Hit>, Den
         Ok(hits) => (hits, DenseStatus::Ok),
         Err(reason) => (vec![], DenseStatus::Unavailable(reason)),
     }
+}
+
+/// None means no socket was configured. All errors stay inside the client.
+pub fn session_search(
+    query: String,
+    scope: String,
+    lexical: Vec<i64>,
+    exclude: Vec<String>,
+    project: Option<String>,
+    n: usize,
+) -> Option<Result<crate::session_search::Ranked, String>> {
+    let request = Request::SessionSearch {
+        query,
+        scope,
+        lexical,
+        exclude,
+        project,
+        n,
+    };
+    let timeout = request_timeout(1500).min(Duration::from_secs(5));
+    Some(exchange_at(socket_path()?, request, timeout))
 }
 
 #[cfg(test)]

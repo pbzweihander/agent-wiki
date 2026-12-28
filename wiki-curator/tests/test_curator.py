@@ -852,6 +852,7 @@ class RunTests(RepoTest):
         self.fixture["move_main"] = {"writes": {"pages/history/2020-01-01-other.md": page("Other session's work.\n")}}
         self.fixture["stage_justification"] = True
         os.environ["WIKI_CURATOR_MODEL"] = "fixture-model"
+        os.environ["AGENT_WIKI_SEARCH_PAGES_ONLY"] = "0"
         result = self.result()
         self.assertEqual(result["outcome"], "merged", result)
         self.assertEqual((self.wiki / A).read_text(), page(NEW))
@@ -867,11 +868,13 @@ class RunTests(RepoTest):
         self.assertEqual(claude["cwd"], str(self.cache / "worktree"))
         self.assertEqual(claude["wiki"], claude["cwd"])
         self.assertEqual(claude["socket"], "")
+        self.assertEqual(claude["search_pages_only"], "1")
         self.assertIn("fixture-model", claude["args"])
         self.assertEqual(claude["args"][claude["args"].index("--setting-sources") + 1], "")
         self.assertIn("--no-session-persistence", claude["args"])
         self.assertIn("Bash(git mv:*)", claude["args"])
         codex = self.calls("codex")[0]
+        self.assertEqual(codex["search_pages_only"], "1")
         self.assertEqual(codex["args"][:7], ["exec", "--skip-git-repo-check", "-s", "read-only", "--color", "never", "-o"])
         self.assertIn("Measured `probe --fast` takes 45s.", codex["prompt"])
         self.assertIn("reported, unverified", codex["prompt"])

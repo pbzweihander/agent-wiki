@@ -3,6 +3,7 @@ mod antigravity;
 mod bot_guard;
 mod bulletin;
 mod codex_recall;
+mod combined_search;
 mod compat;
 mod context;
 mod hook_io;
@@ -20,6 +21,8 @@ mod remind_event;
 mod scan;
 mod search;
 mod semantic;
+mod session_read;
+mod session_search;
 mod sessions;
 mod snapshot;
 mod state;
@@ -55,23 +58,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Fused BM25 and dense search; words are stemmed, prefix-matched and OR-ed
-    Search {
-        #[arg(required = true)]
-        terms: Vec<String>,
-        #[arg(short, default_value_t = 10)]
-        n: i64,
-        #[command(flatten)]
-        filters: search::Filters,
-        /// Use only BM25 ranking, with history pages down-weighted
-        #[arg(long)]
-        no_semantic: bool,
-        #[arg(long)]
-        json: bool,
-        /// Read the existing index as is: no lock, migration or reindexing
-        #[arg(long)]
-        no_refresh: bool,
-    },
+    /// Search wiki pages and past session messages
+    Search(combined_search::Args),
     /// Semantic suggestions from stdin, plus the current project's overview
     Related(related::Args),
     /// Pages injected into a session, newest first
@@ -118,6 +106,9 @@ enum Commands {
     Context(context::Args),
     /// BM25 search over past session transcripts
     Sessions(sessions::Args),
+    /// Read a past session message or find literal text in its session
+    #[command(subcommand)]
+    Session(session_read::Command),
     /// Save a deterministic local session record (hook stdin or batch backfill)
     Record(records::Args),
     /// Periodic UserPromptSubmit reminder, or a reminder after a meaningful event
@@ -157,11 +148,13 @@ fn wiki_root() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .map(|p| expand_home(&p))
-        .unwrap_or_else(|| {
-            crate::compat::directory(
-                &env_path("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share")),
-            )
-        })
+        .unwrap_or_else(default_wiki_root)
+}
+
+fn default_wiki_root() -> PathBuf {
+    crate::compat::directory(
+        &env_path("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share")),
+    )
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -224,7 +217,8 @@ fn ensure_layout(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run(command: &Commands) -> Result<i32> {
+fn run(cli: &Cli) -> Result<i32> {
+    let command = &cli.command;
     if let Commands::Record(args) = command {
         records::run(args)?;
         return Ok(0);
@@ -236,12 +230,12 @@ fn run(command: &Commands) -> Result<i32> {
         return Ok(0);
     }
     let root = wiki_root();
+    if let Commands::Search(args) = command {
+        return combined_search::run(&root, args, cli.hook, cli.dir.is_some());
+    }
     if matches!(
         command,
-        Commands::Search {
-            no_refresh: true,
-            ..
-        } | Commands::List {
+        Commands::List {
             no_refresh: true,
             ..
         }
@@ -249,12 +243,23 @@ fn run(command: &Commands) -> Result<i32> {
         run_read_only(&root, command)?;
         return Ok(0);
     }
-    if let Commands::Sessions(args) = command {
-        ensure_layout(&root)?;
-        let mut lock = storage::lock(&root, "sessions.lock")?;
-        let _guard = lock.write()?;
-        sessions::run(&root, args)?;
-        return Ok(0);
+    if matches!(command, Commands::Sessions(_) | Commands::Session(_)) {
+        let result = (|| {
+            ensure_layout(&root)?;
+            let mut lock = storage::lock(&root, "sessions.lock")?;
+            let _guard = lock.write()?;
+            match command {
+                Commands::Sessions(args) => sessions::run(&root, args),
+                Commands::Session(args) => session_read::run(&root, args),
+                _ => unreachable!(),
+            }
+        })();
+        return match command {
+            Commands::Session(_) => result.map_err(session_read::public_error),
+            Commands::Sessions(args) if args.json => result.map_err(session_read::public_error),
+            _ => result,
+        }
+        .map(|()| 0);
     }
     if matches!(command, Commands::Related(_)) {
         related::prepare_input();
@@ -340,25 +345,11 @@ fn run_read_only(root: &Path, command: &Commands) -> Result<()> {
             "agent-wiki: no index yet under {}; run the command without --no-refresh to build it",
             root.display()
         );
-        if let Commands::Search { json: true, .. } = command {
-            println!(
-                "{}",
-                serde_json::json!({"hits": [], "dense": "disabled", "lexical": false})
-            );
-        }
         return Ok(());
     };
     match command {
-        Commands::Search {
-            terms,
-            n,
-            filters,
-            no_semantic,
-            json,
-            ..
-        } => search::search(root, &db, terms, *n, filters, *no_semantic, *json),
         Commands::List { n, filters, .. } => search::list(root, &db, *n, filters),
-        _ => unreachable!("only search and list have --no-refresh"),
+        _ => unreachable!("only list uses this read-only path"),
     }
 }
 
@@ -371,14 +362,7 @@ fn run_locked(root: &Path, command: &Commands) -> Result<i32> {
     let mut db = index::open(root)?;
     index::refresh(root, &mut db)?;
     match command {
-        Commands::Search {
-            terms,
-            n,
-            filters,
-            no_semantic,
-            json,
-            ..
-        } => search::search(root, &db, terms, *n, filters, *no_semantic, *json)?,
+        Commands::Search(_) => unreachable!(),
         Commands::Related(args) => related::run(root, &db, args)?,
         Commands::Injections(args) => injections::run(root, &db, args)?,
         Commands::SkillPages(args) => recall::run_skill_pages(root, &db, args)?,
@@ -396,8 +380,7 @@ fn run_locked(root: &Path, command: &Commands) -> Result<i32> {
             probe_top,
         } => return sync::check(root, &db, paths, *probe, *probe_top),
         Commands::Context(args) => context::run(root, &db, args)?,
-        Commands::Sessions(args) => sessions::run(root, args)?,
-        Commands::Record(_) => unreachable!(),
+        Commands::Sessions(_) | Commands::Session(_) | Commands::Record(_) => unreachable!(),
         Commands::Remind(args) => remind::run(root, &db, args)?,
         Commands::Recall(args) => recall::run(root, &db, args)?,
         Commands::Bulletin(args) => bulletin::run(root, &db, args)?,
@@ -490,10 +473,10 @@ fn main() {
         std::process::exit(if is_hook || !failed { 0 } else { 1 });
     }
     let result = if is_hook {
-        std::panic::catch_unwind(|| run(&cli.command))
+        std::panic::catch_unwind(|| run(&cli))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("hook failed")))
     } else {
-        run(&cli.command)
+        run(&cli)
     };
     let code = match result {
         Ok(code) => code,

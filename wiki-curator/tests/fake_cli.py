@@ -16,6 +16,7 @@ with Path(os.environ["CURATOR_CALLS"]).open("a") as stream:
     stream.write(json.dumps({"name": name, "args": sys.argv[1:], "cwd": os.getcwd(),
                              "wiki": os.environ.get("AGENT_WIKI_DIR"),
                              "socket": os.environ.get("AGENT_WIKI_SOCKET"),
+                             "search_pages_only": os.environ.get("AGENT_WIKI_SEARCH_PAGES_ONLY"),
                              "prompt": prompt, "head": head}) + "\n")
 
 

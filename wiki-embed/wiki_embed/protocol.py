@@ -12,6 +12,32 @@ def page_id(value):
     return result
 
 
+def session_request(value):
+    """Validate session_search. Errors never repeat any part of the request."""
+    def text(item):
+        # JSON can smuggle in lone surrogates, which have no UTF-8 form.
+        return isinstance(item, str) and not any("\ud800" <= c <= "\udfff" for c in item)
+
+    query, scope, lexical, exclude, project, n = (
+        value.get(key) for key in ("query", "scope", "lexical", "exclude", "project", "n"))
+    if not text(query) or not query.strip():
+        raise ValueError("query must be a nonempty string")
+    if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
+        raise ValueError("scope must be 64 lowercase hexadecimal digits")
+    if (not isinstance(lexical, list) or len(lexical) > 20
+            or any(type(item) is not int or not 0 < item < 2 ** 63 for item in lexical)
+            or len(set(lexical)) != len(lexical)):
+        raise ValueError("lexical must contain at most 20 distinct positive row IDs")
+    if not isinstance(exclude, list) or len(exclude) > 4 or not all(map(text, exclude)):
+        raise ValueError("exclude must contain at most 4 strings")
+    if "project" not in value or not (project is None or text(project)):
+        raise ValueError("project must be a string or null")
+    if type(n) is not int or not 1 <= n <= 40:
+        raise ValueError("n must be an integer between 1 and 40")
+    return {"op": "session_search", "query": query, "scope": scope, "lexical": lexical,
+            "exclude": exclude, "project": project, "n": n}
+
+
 def encode_message(message):
     return (json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
 
@@ -30,6 +56,8 @@ def decode_request(line):
     op = value.get("op")
     if op == "status":
         return {"op": op}
+    if op == "session_search":
+        return session_request(value)
     if op == "probe":
         queries, n, states = value.get("queries"), value.get("n"), value.get("states")
         if (not isinstance(queries, list) or not 1 <= len(queries) <= 200

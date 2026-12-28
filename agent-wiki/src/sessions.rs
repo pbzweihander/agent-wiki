@@ -1,4 +1,4 @@
-use crate::{env_path, home, index, records, scan, search, transcript};
+use crate::{env_path, home, index, records, scan, search, session_read, transcript};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 use clap::Args as ClapArgs;
@@ -39,6 +39,9 @@ pub struct Args {
     pub records: bool,
     #[arg(long, value_parser = ["claude", "codex", "antigravity"])]
     pub harness: Option<String>,
+    /// Emit JSON hits with message references for session get and scan
+    #[arg(long, conflicts_with_all = ["context", "records"])]
+    pub json: bool,
 }
 
 const INDEX_FORMAT: i64 = 6;
@@ -576,7 +579,7 @@ fn antigravity_exclusion(path: &Path, meta: &Antigravity) -> Result<Option<&'sta
     Ok(cwd_reason)
 }
 
-fn harness_label<'a>(harness: &'a str, originator: &str) -> &'a str {
+pub(crate) fn harness_label<'a>(harness: &'a str, originator: &str) -> &'a str {
     if harness == "antigravity" && originator == ANTIGRAVITY_ORCA {
         "antigravity/orca"
     } else {
@@ -933,13 +936,53 @@ pub(crate) fn relevance_params(project: &Option<String>, now: DateTime<Utc>) -> 
     ]
 }
 
+pub(crate) fn excluded_session_ids(explicit: Option<String>) -> impl Iterator<Item = String> {
+    [
+        explicit,
+        env::var("CLAUDE_SESSION_ID").ok(),
+        env::var("CODEX_THREAD_ID").ok(),
+        env::var("ANTIGRAVITY_CONVERSATION_ID").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|id| !id.is_empty())
+}
+
+fn open_refreshed(root: &Path, reindex: bool) -> Result<Connection> {
+    if reindex {
+        index::remove_index(root, "sessions.sqlite")?;
+    }
+    refresh_db(crate::storage::open(root, "sessions.sqlite")?)
+}
+
+pub(crate) fn open_for_read(root: &Path) -> Result<Connection> {
+    // The caller holds sessions.lock in the validated private state directory.
+    // Reference-based reads and searches can rebuild it from configured sources.
+    // Opening it directly leaves legacy persistent databases in place.
+    refresh_db(private_db(
+        &crate::storage::dir(root).join("sessions.sqlite"),
+    )?)
+}
+
+fn refresh_db(mut db: Connection) -> Result<Connection> {
+    db.busy_timeout(StdDuration::from_secs(30))?;
+    initialize(&db)?;
+    refresh_sources(
+        &mut db,
+        &source_dirs()?,
+        &codex_source_dirs()?,
+        &antigravity_source_dirs()?,
+    )?;
+    Ok(db)
+}
+
 pub fn run(root: &Path, args: &Args) -> Result<()> {
     if args.records {
         return records::search(args);
     }
     let query = search::fts_query(&args.terms);
     if query.is_empty() {
-        bail!("no search terms");
+        return Err(session_read::InputError::NoTerms.into());
     }
     let mut where_sql = String::new();
     let mut values = vec![SqlValue::Text(query.clone())];
@@ -954,37 +997,31 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
         }
     }
     let now = Utc::now();
-    for (op, value) in [(">=", &args.after), ("<", &args.before)] {
+    for (op, flag, value) in [
+        (">=", "--after", &args.after),
+        ("<", "--before", &args.before),
+    ] {
         if let Some(value) = value {
             where_sql += &format!(" and m.ts {op} ?");
-            values.push(date(value, now)?.into());
+            let value = date(value, now).map_err(|error| {
+                if args.json {
+                    session_read::InputError::Date(flag).into()
+                } else {
+                    error
+                }
+            })?;
+            values.push(value.into());
         }
     }
-    for id in [
-        args.exclude_session.clone(),
-        env::var("CLAUDE_SESSION_ID").ok(),
-        env::var("CODEX_THREAD_ID").ok(),
-        env::var("ANTIGRAVITY_CONVERSATION_ID").ok(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|id| !id.is_empty())
-    {
+    for id in excluded_session_ids(args.exclude_session.clone()) {
         where_sql += " and m.session_id != ?";
         values.push(id.into());
     }
-    if args.reindex {
-        index::remove_index(root, "sessions.sqlite")?;
-    }
-    let mut db = crate::storage::open(root, "sessions.sqlite")?;
-    db.busy_timeout(StdDuration::from_secs(30))?;
-    initialize(&db)?;
-    refresh_sources(
-        &mut db,
-        &source_dirs()?,
-        &codex_source_dirs()?,
-        &antigravity_source_dirs()?,
-    )?;
+    let db = if args.json && !args.reindex {
+        open_for_read(root)?
+    } else {
+        open_refreshed(root, args.reindex)?
+    };
     values.extend(relevance_params(&args.project, now));
     let order = relevance_order("messages_fts", "m.project", "m.ts");
     let mut stmt = db.prepare(&format!("select m.id, m.session_id, m.role, m.ts, snippet(messages_fts, 0, '[', ']', '…', 40)
@@ -999,6 +1036,15 @@ pub fn run(root: &Path, args: &Args) -> Result<()> {
         })
     })?;
     let groups = group_hits(hits, args.n)?;
+    if args.json {
+        return session_read::print_search(
+            root,
+            &db,
+            groups
+                .into_iter()
+                .flat_map(|(_, hits)| hits.into_iter().map(|hit| (hit.id, hit.snippet))),
+        );
+    }
     if groups.is_empty() {
         let count: i64 = db.query_row("select count(*) from messages", [], |r| r.get(0))?;
         println!(

@@ -625,6 +625,38 @@ fn open() -> Result<Connection> {
     Ok(db)
 }
 
+#[derive(Serialize)]
+pub(crate) struct Summary {
+    pub files_written: i64,
+    pub commits: i64,
+    pub failures: i64,
+}
+
+pub(crate) fn summary(root: &Path, harness: &str, session: &str) -> Option<Summary> {
+    let path = crate::storage::dir(root).join("records.sqlite");
+    let path = match fs::symlink_metadata(&path) {
+        Ok(_) => path,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => root.join("records.sqlite"),
+        Err(_) => return None,
+    };
+    let db = crate::snapshot::open(&path).ok()?;
+    db.query_row(
+        "select coalesce(json_array_length(body, '$.files_written'), 0),
+                coalesce(json_array_length(body, '$.commits'), 0),
+                coalesce(json_array_length(body, '$.failures'), 0)
+         from records where session_id = ? and harness = ?",
+        params![session, harness],
+        |row| {
+            Ok(Summary {
+                files_written: row.get(0)?,
+                commits: row.get(1)?,
+                failures: row.get(2)?,
+            })
+        },
+    )
+    .ok()
+}
+
 fn initialize(db: &Connection) -> Result<()> {
     db.execute_batch("create table if not exists records(id integer primary key, session_id text unique not null, harness text, project text, ended text, body text);
         create table if not exists records_state(version integer);")?;

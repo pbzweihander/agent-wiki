@@ -219,6 +219,7 @@ The wiki defaults to `~/.local/share/agent-wiki`. Environment settings:
 | `WIKI_CURATOR_ADJUDICATE` | Set to `0` to disable adjudication of Codex rejections; enabled otherwise. |
 | `WIKI_CURATOR_INVENTED_GATE` | `report` (default) records invented tokens; `reject` rejects them. Other values are task errors. |
 | `AGENT_WIKI_SOCKET` | Dense recall socket; an explicitly empty value disables dense recall. CLI commands in the worktree always receive an empty value. |
+| `AGENT_WIKI_SEARCH_PAGES_ONLY` | Curator task subprocesses receive `1`. The CLI defaults to page search and rejects explicit `--scope all` and `--scope sessions`. This setting controls search scope only. |
 | `XDG_RUNTIME_DIR` | When `AGENT_WIKI_SOCKET` is unset, dense recall uses `$XDG_RUNTIME_DIR/agent-wiki/embed.sock`. Without either variable, dense recall is unavailable. |
 | `XDG_CACHE_HOME` | Cache root, default `~/.cache`. State is in its `wiki-curator/` directory. |
 

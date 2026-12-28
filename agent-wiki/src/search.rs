@@ -395,30 +395,42 @@ pub fn ranked(
 pub fn search(
     root: &Path,
     db: &Connection,
-    terms: &[String],
-    n: i64,
-    filters: &Filters,
-    no_semantic: bool,
-    json: bool,
+    args: &crate::combined_search::Args,
+    combined: bool,
+    out: &mut impl Write,
+    err: &mut impl Write,
 ) -> Result<()> {
-    let query = fts_query(terms);
+    let query = fts_query(&args.terms);
     if query.is_empty() {
         bail!("no search terms");
     }
-    let dense_mode = if no_semantic {
+    let dense_mode = if args.no_semantic {
         DenseMode::Disabled
     } else {
         DenseMode::Search
     };
-    let (rows, dense) = ranked(db, &query, &terms.join(" "), n, filters, dense_mode)?;
+    let (rows, dense) = ranked(
+        db,
+        &query,
+        &args.terms.join(" "),
+        args.n,
+        &args.filters,
+        dense_mode,
+    )?;
+    let dense = match dense {
+        DenseStatus::Unavailable(_) if combined => {
+            DenseStatus::Unavailable("page semantic search unavailable".into())
+        }
+        status => status,
+    };
     render(
         root,
         db,
         &query,
-        SearchOutput::new(rows, dense, n),
-        json,
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        SearchOutput::new(rows, dense, args.n),
+        args.json,
+        out,
+        err,
     )
 }
 

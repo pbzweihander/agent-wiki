@@ -83,6 +83,63 @@ operations require a finite `min` between -1 and 1 and use the usual
 5,000 ms by default (`AGENT_WIKI_SEMANTIC_BATCH_TIMEOUT_MS`); hooks keep their
 separate 300 ms budget.
 
+### Session search
+
+`session_search` ranks past conversation messages for the CLI's `search`. The CLI
+sends its own keyword matches; the server adds semantic ones and orders both:
+
+```json
+{"op":"session_search","query":"캐시 손상","scope":"<64 hex digits>","lexical":[12,7],"exclude":["<session id>"],"project":null,"n":40}
+{"ok":true,"tier":"gpu","results":{"mode":"reranked","partial":false,"hits":[{"id":12,"ref":"v1~12~<ts>~<digest>","offset":640,"via":"both","reranked":true}]}}
+```
+
+Every request field is required. `lexical` holds up to 20 distinct row IDs in
+keyword rank order, `exclude` up to four exact session IDs, `project` an exact
+name or null, and `n` is 1–40. `scope` is the CLI's digest of the canonical wiki
+and state directories. The server compares it with its own configured
+directories and never accepts a path. `offset` counts Unicode characters from the
+start of the message to the best passage. If that 800-character passage contains
+an exact identifier from the query that the CLI's 320-character excerpt would cut
+off, `offset` moves forward within the passage to show it; ranking and the
+reranker still use the whole passage. `ref` identifies the exact message content that was ranked, so the
+client must look it up again and drop a hit that no longer matches. Responses
+contain no message text, session ID, project, path or query, and errors are fixed
+descriptions.
+
+The 20 best messages by cosine are fused with `lexical` using reciprocal rank
+fusion (`k=60`). On the GPU the first ten are reranked by their best passage;
+the CPU never reranks. Messages containing an identifier from the query exactly,
+such as `journal.max_bytes` or `cache_v2.sqlite`, stay ahead of the others on both
+tiers. A GPU error repeats the request on the CPU. `mode` is `bm25`, `dense` or
+`reranked`. `partial` means the semantic index does not cover the current database.
+At most two requests run at once; further ones get a busy error.
+
+Session vectors are separate from the page index: no other operation sees them.
+A dedicated worker reads `sessions.sqlite` read-only in short transactions, and
+never creates, migrates or repairs it. Nothing is read until the first request,
+which does not wait for the index. Later requests pick up database changes; there
+is no periodic scan. Messages are split into 800-character passages with 160
+characters of overlap and embedded newest first.
+
+- Page indexing, `related` and explicit searches go before each session batch.
+- On the GPU, batches hold eight passages. After ten seconds of work the worker
+  rests until a poll sees the card below 50% busy without our own load, or 30 seconds.
+  The yield rules below still apply.
+- On the CPU it embeds one passage at a time, rests four times as long as that
+  took, and stops ten minutes after the last request.
+- A message is embedded up to 64 passages (about 41,000 characters), and the index
+  up to 262,144 passages, keeping the newest. Anything beyond leaves `partial` set.
+
+Vectors are cached in `session-vectors.sqlite` (mode 0600) in the state directory,
+keyed by content digest and stored as 8-bit integers. It holds no text, session
+IDs or paths. A damaged or outdated cache is rebuilt. If it cannot be used safely,
+vectors stay in memory. Deleted or changed messages disappear from results at once;
+their vectors are removed from the cache five minutes later, so that
+`--reindex` can reuse them. Both databases must be regular files owned by the user,
+and `sessions.sqlite` and its directory must not be writable by others.
+
+### Models and indexing
+
 Both tiers run bge-m3, so there is one shared in-memory index and vector file,
 with no re-embedding when the tier changes. When the card has room at startup,
 the GPU models load first and begin indexing without waiting for the CPU model.

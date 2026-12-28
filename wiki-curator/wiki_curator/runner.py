@@ -277,7 +277,12 @@ def perform_task(wiki, worktree, timestamp, task, state, result):
     invented_mode = os.environ.get("WIKI_CURATOR_INVENTED_GATE", "report")
     if invented_mode not in ("report", "reject"):
         raise ValueError("WIKI_CURATOR_INVENTED_GATE must be report or reject")
-    env = {**os.environ, "AGENT_WIKI_DIR": str(worktree), "AGENT_WIKI_SOCKET": ""}
+    env = {
+        **os.environ,
+        "AGENT_WIKI_DIR": str(worktree),
+        "AGENT_WIKI_SOCKET": "",
+        "AGENT_WIKI_SEARCH_PAGES_ONLY": "1",
+    }
     parent = git(worktree, "rev-parse", "HEAD").strip()
     result["parent_commit"] = parent
     gates = result["gates"]

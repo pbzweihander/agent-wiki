@@ -16,6 +16,8 @@ from .core import (CPU_MODEL, Snapshot, Thresholds, cache_path, load_snapshot,
 from .models import Models
 from .policy import ComputeProbe, TierPolicy, read_gpu
 from .protocol import MAX_LINE, decode_request, encode_message
+from .session_store import SessionError
+from .sessions import ModelFailure, SessionIndex
 
 LOG = logging.getLogger("wiki-embed")
 
@@ -28,6 +30,9 @@ class Tier:
     cancelled: threading.Event = field(default_factory=threading.Event)
     users: int = 0
     indexing: int = 0
+    # Session work is separate so that prompt hooks and page indexing go first.
+    searches: int = 0
+    background: int = 0
 
 
 class Daemon:
@@ -53,10 +58,13 @@ class Daemon:
         self.gpu_work = 0
         self.last_gpu_work = float("-inf")
         self.gpu_failed = False
+        self.gpu_quiet_at = float("-inf")
+        self.sessions = SessionIndex(self.root, self)
         self.threads = []
 
     def start(self):
-        for target in (self._monitor, self._cpu_worker, self._gpu_worker, self._index_worker):
+        for target in (self._monitor, self._cpu_worker, self._gpu_worker, self._index_worker,
+                       self._session_worker):
             thread = threading.Thread(target=target, daemon=True, name=target.__name__)
             self.threads.append(thread)
             thread.start()
@@ -68,6 +76,7 @@ class Daemon:
                 if tier:
                     tier.cancelled.set()
             self.lock.notify_all()
+        self.sessions.stop()
         # Workers are daemonic because a native model load cannot be interrupted.
         for thread in self.threads:
             thread.join(timeout=1)
@@ -109,6 +118,8 @@ class Daemon:
                     self.foreign_compute = foreign
                     self.reading = reading
                     idle = self.gpu_work == 0 and self.last_gpu_work < last_poll
+                    if idle and reading is not None and reading.busy < 50:
+                        self.gpu_quiet_at = now
                     failed = self.gpu_failed
                     self.gpu_failed = False
                 # Count only intervals without our own work as external GPU load.
@@ -177,7 +188,7 @@ class Daemon:
         def encode(texts):
             # Yield between batches to already-running queries, never the reverse.
             with self.lock:
-                while tier.users and not self._interrupted(tier):
+                while (tier.users or tier.searches) and not self._interrupted(tier):
                     self.lock.wait(timeout=0.1)
             if self._interrupted(tier):
                 raise InterruptedError("refresh cancelled")
@@ -266,7 +277,7 @@ class Daemon:
 
     def _dispose(self, tier):
         with self.lock:
-            while tier.users or tier.indexing:
+            while tier.users or tier.indexing or tier.searches or tier.background:
                 self.lock.wait(timeout=0.1)
         tier.model.close()
 
@@ -326,7 +337,105 @@ class Daemon:
                 if tier:
                     self._dispose(tier)
 
+    # Session search. Failures are logged by type only: messages and tracebacks
+    # from a tokenizer or SQLite can quote conversation text.
+
+    def _session_worker(self):
+        self.sessions.run()
+
+    def session_tier(self):
+        with self.lock:
+            tier = self.gpu if self.gpu_wanted.is_set() else self.cpu
+            return tier.name if tier else None
+
+    def gpu_quiet_since(self, moment):
+        with self.lock:
+            return self.gpu_quiet_at > moment
+
+    def _session_failure(self, tier, error):
+        LOG.warning("Session inference failed on %s: %s", tier.name, type(error).__name__)
+        if tier.name == "gpu":
+            with self.lock:
+                self.gpu_failed = True
+            self._withdraw_gpu()
+        return ModelFailure("session inference failed")
+
+    def encode_sessions(self, name, texts):
+        """Embed one small batch as (vectors, seconds), or None if the tier must yield."""
+        with self.lock:
+            tier = getattr(self, name)
+            if tier is None or self._interrupted(tier):
+                return None
+            tier.background += 1
+        try:
+            with self.lock:
+                while (tier.users or tier.searches or tier.indexing) and not self._interrupted(tier):
+                    self.lock.wait(timeout=0.1)
+                if self._interrupted(tier):
+                    return None
+            started = time.monotonic()
+            try:
+                with self._activity(name == "gpu"):
+                    vectors = tier.model.encode_passages(texts)
+            except Exception as error:
+                raise self._session_failure(tier, error) from None
+            return vectors, time.monotonic() - started
+        finally:
+            with self.lock:
+                tier.background -= 1
+                self.lock.notify_all()
+
+    def _session_model(self, tier, call):
+        def run(*args):
+            with self.lock:
+                # Prompt hooks have a 300 ms budget; let one already running finish.
+                self.lock.wait_for(lambda: not tier.users, timeout=0.2)
+            try:
+                with self._activity(tier.name == "gpu"):
+                    return call(*args)
+            except Exception as error:
+                raise self._session_failure(tier, error) from None
+        return run
+
+    def _session_search(self, request):
+        scope = self.sessions.check_scope(request["scope"])
+        self.sessions.wake()
+        if not self.sessions.gate.acquire(blocking=False):
+            raise SessionError("session search is busy")
+        try:
+            for name in ("gpu", "cpu"):
+                with self.lock:
+                    tier = getattr(self, name)
+                    if tier is None:
+                        continue
+                    tier.searches += 1
+                try:
+                    results = self.sessions.search(
+                        request, scope, self._session_model(tier, tier.model.encode_query),
+                        self._session_model(tier, tier.model.rerank) if name == "gpu" else None)
+                    return {"ok": True, "tier": name, "results": results}
+                except ModelFailure:
+                    # Also reached for unusable output, which the model call accepted.
+                    if name == "gpu":
+                        with self.lock:
+                            self.gpu_failed = True
+                        self._withdraw_gpu()
+                finally:
+                    with self.lock:
+                        tier.searches -= 1
+                        self.lock.notify_all()
+            raise SessionError("session models are unavailable")
+        except SessionError:
+            raise
+        except Exception as error:
+            LOG.warning("Session search failed: %s", type(error).__name__)
+            raise SessionError("session search failed") from None
+        finally:
+            self.sessions.gate.release()
+
     def handle(self, request):
+        if request["op"] == "session_search":
+            return self._session_search(request)
         if request["op"] == "status":
             with self.lock:
                 tier = self.gpu or self.cpu
