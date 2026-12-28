@@ -601,14 +601,23 @@ class IndexTests(SessionCase):
             calls.assert_not_called()
         self.assertEqual(len(self.model.encoded), 6)
 
+    def test_global_passage_limit(self):
+        self.assertEqual(sessions.MAX_CHUNKS, 1_048_576)
+
     def test_newest_first_and_size_limit(self):
-        numbers = [self.add(f"cache {i}", ts=f"2026-01-0{9 - i}T00:00:00.000Z") for i in range(4)]
+        numbers = [self.add(f"cache {i}", ts=f"2026-01-0{8 - i}T00:00:00.000Z") for i in range(3)]
         with patch.object(sessions, "MAX_CHUNKS", 3):
             self.drain()
             self.assertEqual(self.model.encoded, ["cache 0", "cache 1", "cache 2"])
             found = self.search("cache")
-        self.assertTrue(found["partial"])
-        self.assertEqual({h["id"] for h in found["hits"]}, set(numbers[:3]))
+            self.assertFalse(found["partial"])
+            self.assertEqual({h["id"] for h in found["hits"]}, set(numbers))
+
+            newest = self.add("cache newest", ts="2026-01-09T00:00:00.000Z")
+            self.drain()
+            found = self.search("cache")
+            self.assertTrue(found["partial"])
+            self.assertEqual({h["id"] for h in found["hits"]}, {newest, *numbers[:2]})
 
     def test_deleted_vectors_are_removed_after_a_grace_period(self):
         gone, kept = self.add("cache 1"), self.add("cache 2")

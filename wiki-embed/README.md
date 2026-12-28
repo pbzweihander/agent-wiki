@@ -128,7 +128,9 @@ characters of overlap and embedded newest first.
 - On the CPU it embeds one passage at a time, rests four times as long as that
   took, and stops ten minutes after the last request.
 - A message is embedded up to 64 passages (about 41,000 characters), and the index
-  up to 262,144 passages, keeping the newest. Anything beyond leaves `partial` set.
+  up to 1,048,576 passages, keeping the newest. Anything beyond leaves `partial` set.
+  This is 1 GiB of raw BGE-M3 vectors at 1024 dimensions with 8-bit integers.
+  Database size and process memory can exceed 1 GiB.
 
 Vectors are cached in `session-vectors.sqlite` (mode 0600) in the state directory,
 keyed by content digest and stored as 8-bit integers. It holds no text, session

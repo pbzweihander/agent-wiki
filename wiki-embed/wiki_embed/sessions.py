@@ -22,8 +22,8 @@ CHUNK_STEP = 640
 EXCERPT_CHARS = 320  # what the CLI prints from a hit's offset
 # About 41,000 characters. Later text stays reachable through the CLI's BM25.
 MAX_MESSAGE_CHUNKS = 64
-# 256 MiB of vectors at 1024 dimensions; the newest messages are kept.
-MAX_CHUNKS = 256 * 1024
+# 1 GiB of raw int8 vectors at 1024 dimensions; newest messages are kept.
+MAX_CHUNKS = 1024 * 1024
 BLOCK_ROWS = 4096
 SCAN_ROWS = 256  # small enough that BLAS stays on one thread and in cache
 
